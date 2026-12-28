@@ -1,0 +1,78 @@
+const PHOTO_DIR = 'closet_photos';
+
+function getCapFilesystem() {
+  const cap = window.Capacitor;
+  if (cap && cap.isNativePlatform && cap.isNativePlatform() && cap.Plugins?.Filesystem) {
+    return cap.Plugins.Filesystem;
+  }
+  return null;
+}
+
+// 1) 업로드한 파일을 앱 전용 폴더에 복사 저장
+async function savePhotoToAppFolder(itemId, file) {
+  const fs = getCapFilesystem();
+  const objectUrl = URL.createObjectURL(file);
+  sessionImageUrls[itemId] = objectUrl;
+
+  if (!fs) return '';
+
+  const ext = (file.name.split('.').pop() || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg';
+  const relativePath = `${PHOTO_DIR}/${itemId}.${ext}`;
+
+  const base64Data = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+
+  await fs.writeFile({
+    path: relativePath,
+    data: base64Data,
+    directory: 'DATA', // 앱 내부 저장소(filesDir)
+    recursive: true
+  });
+
+  return relativePath;
+}
+
+// 2) 앱 켤 때 closet_photos 폴더만 스캔해 메타데이터와 매칭 로드
+async function loadPhotosFromAppFolder() {
+  const fs = getCapFilesystem();
+  if (!fs) return;
+
+  try {
+    const dirRes = await fs.readdir({ path: PHOTO_DIR, directory: 'DATA' });
+    const files = dirRes.files || [];
+
+    for (const f of files) {
+      const fileName = typeof f === 'string' ? f : f.name;
+      const itemId = fileName.replace(/\.[^.]+$/, '');
+      const exists = closetItems.some(item => item.id === itemId);
+      if (!exists) continue;
+
+      const uriRes = await fs.getUri({
+        path: `${PHOTO_DIR}/${fileName}`,
+        directory: 'DATA'
+      });
+      sessionImageUrls[itemId] = window.Capacitor.convertFileSrc(uriRes.uri);
+    }
+  } catch (e) {
+    // 첫 실행 시 폴더가 없을 수 있음
+  }
+}
+
+// 3) 옷 삭제 시 앱 전용 폴더 내 복사본도 삭제
+async function deletePhotoFromAppFolder(item) {
+  const id = typeof item === 'string' ? item : item?.id;
+  delete sessionImageUrls[id];
+
+  const fs = getCapFilesystem();
+  if (!fs || !item?.photoPath) return;
+
+  try {
+    await fs.deleteFile({ path: item.photoPath, directory: 'DATA' });
+  } catch (e) {
+    // 이미 삭제된 파일이면 무시
+  }
+}
