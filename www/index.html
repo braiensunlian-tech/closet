@@ -176,7 +176,9 @@
               <option value="스트릿/워크웨어">스트릿/워크웨어</option>
               <option value="미니멀 올블랙">미니멀 올블랙</option>
               <option value="댄디/남친룩">댄디/남친룩</option>
+              <option value="__custom__">직접 입력...</option>
             </select>
+            <input id="rec-mood-custom" type="text" placeholder="예: 소개팅 룩, 비 오는 날 출근룩" class="hidden mt-2 w-full border border-slate-300 rounded-lg px-3 py-2 text-sm" />
           </div>
           <div>
             <label for="rec-anchor" class="block text-xs font-medium text-slate-600 mb-1">필수 포함 아이템 (선택)</label>
@@ -514,6 +516,12 @@
     if (savedKey) document.getElementById('api-key-input').value = savedKey;
     document.getElementById('api-key-input').addEventListener('input', (e) => localStorage.setItem(API_KEY_STORAGE, e.target.value.trim()));
 
+    document.getElementById('rec-mood').addEventListener('change', (e) => {
+      const customInput = document.getElementById('rec-mood-custom');
+      customInput.classList.toggle('hidden', e.target.value !== '__custom__');
+      if (e.target.value === '__custom__') customInput.focus();
+    });
+
     function populateAnchorSelect() {
       const sel = document.getElementById('rec-anchor');
       const prev = sel.value;
@@ -544,7 +552,10 @@
     document.getElementById('btn-generate-rec').addEventListener('click', async () => {
       const apiKey = document.getElementById('api-key-input').value.trim();
       const season = document.getElementById('rec-season').value;
-      const mood = document.getElementById('rec-mood').value;
+      const moodSelect = document.getElementById('rec-mood').value;
+      const mood = moodSelect === '__custom__'
+        ? (document.getElementById('rec-mood-custom').value.trim() || '꾸안꾸 캐주얼')
+        : moodSelect;
       const anchorId = document.getElementById('rec-anchor').value;
       const statusEl = document.getElementById('rec-status');
 
@@ -656,10 +667,30 @@
       }
       ctx.fillStyle = '#0f172a'; ctx.font = 'bold 24px sans-serif';
       ctx.fillText(rec.title, 24, size + 46, size - 48);
-      const a = document.createElement('a');
-      a.download = (rec.title || 'lookbook').replace(/[\\/:*?"<>|\s]+/g, '_') + '.png';
-      a.href = canvas.toDataURL('image/png');
-      a.click();
+
+      const fileName = (rec.title || 'lookbook').replace(/[\\/:*?"<>|\s]+/g, '_') + '.png';
+      const dataUrl = canvas.toDataURL('image/png');
+      const fs = getCapFilesystem();
+
+      if (fs) {
+        try {
+          const base64Data = dataUrl.split(',')[1];
+          await fs.writeFile({
+            path: 'Download/' + fileName,
+            data: base64Data,
+            directory: 'EXTERNAL_STORAGE',
+            recursive: true
+          });
+          alert('Download 폴더에 저장되었습니다: ' + fileName);
+        } catch (e) {
+          alert('저장 실패: ' + (e.message || '저장소 권한을 확인해 주세요.'));
+        }
+      } else {
+        const a = document.createElement('a');
+        a.download = fileName;
+        a.href = dataUrl;
+        a.click();
+      }
     }
 
     renderCloset();
