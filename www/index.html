@@ -66,10 +66,6 @@
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
-          <label class="cursor-pointer bg-slate-100 hover:bg-slate-200 text-slate-800 px-3 py-2 rounded-lg text-xs font-medium transition">
-            사진 일괄 연결
-            <input id="bulk-image-input" type="file" accept="image/*" multiple class="hidden" />
-          </label>
           <button type="button" id="btn-export-json" class="bg-white border border-slate-300 hover:bg-slate-50 px-3 py-2 rounded-lg text-xs font-medium">목록 백업(JSON)</button>
           <button type="button" id="btn-reset-default" class="bg-white border border-rose-200 text-rose-600 hover:bg-rose-50 px-3 py-2 rounded-lg text-xs font-medium">초기 옷장 복원</button>
         </div>
@@ -144,15 +140,9 @@
     <!-- 3. AI 코디 추천 & 룩북 -->
     <section id="tab-recommend" class="hidden space-y-6">
       <div class="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
-        <div class="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h2 class="text-lg font-bold">텍스트 AI 코디 추천 &amp; 2×2 룩북</h2>
-            <p class="text-sm text-slate-500 mt-0.5">사진은 보내지 않고 <strong>옷장의 텍스트 정보</strong>만 AI에 보내 토큰을 아낍니다.</p>
-          </div>
-          <label class="cursor-pointer bg-slate-100 hover:bg-slate-200 text-slate-800 px-3 py-2 rounded-lg text-xs font-medium transition">
-            룩북용 사진 일괄 연결
-            <input id="rec-bulk-image-input" type="file" accept="image/*" multiple class="hidden" />
-          </label>
+        <div>
+          <h2 class="text-lg font-bold">텍스트 AI 코디 추천 &amp; 2×2 룩북</h2>
+          <p class="text-sm text-slate-500 mt-0.5">사진은 보내지 않고 <strong>옷장의 텍스트 정보</strong>만 AI에 보내 토큰을 아낍니다.</p>
         </div>
 
         <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -201,6 +191,8 @@
 
   <script>
     const STORAGE_KEY = 'smart_closet_v4_metadata';
+    const INIT_FLAG_KEY = 'smart_closet_initialized_v1';
+    const META_FILE_PATH = 'closet_metadata.json';
     const API_KEY_STORAGE = 'smart_closet_gemini_key';
     const PHOTO_DIR = 'closet_photos';
 
@@ -208,6 +200,7 @@
     let currentAddFile = null;
     let currentAddPreviewUrl = null;
     let lastRecommendations = [];
+    let closetItems = [];
 
     const DEFAULT_ITEMS = [
       { id: 'o1', name: '블랙 퍼 후드 블루종', category: '아우터', color: '블랙/그레이퍼', seasons: ['겨울'], fileName: '', photoPath: '' },
@@ -249,6 +242,73 @@
       return null;
     }
 
+    function encodeUtf8Base64(str) {
+      const bytes = new TextEncoder().encode(str);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin);
+    }
+
+    function decodeUtf8Base64(b64) {
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new TextDecoder().decode(bytes);
+    }
+
+    async function syncMetadataToAppFolder(items) {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
+        localStorage.setItem(INIT_FLAG_KEY, '1');
+      } catch (e) {}
+
+      const fs = getCapFilesystem();
+      if (!fs) return;
+      try {
+        await fs.writeFile({
+          path: META_FILE_PATH,
+          data: encodeUtf8Base64(JSON.stringify(items)),
+          directory: 'DATA',
+          recursive: true
+        });
+      } catch (e) {}
+    }
+
+    async function loadMetadataWithFallback() {
+      let initialized = false;
+      try { initialized = localStorage.getItem(INIT_FLAG_KEY) === '1'; } catch (e) {}
+
+      let items = null;
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) items = parsed;
+        }
+      } catch (e) {}
+
+      if (!items) {
+        const fs = getCapFilesystem();
+        if (fs) {
+          try {
+            const res = await fs.readFile({ path: META_FILE_PATH, directory: 'DATA' });
+            const parsed = JSON.parse(decodeUtf8Base64(res.data || ''));
+            if (Array.isArray(parsed)) {
+              items = parsed;
+              initialized = true;
+            }
+          } catch (e) {}
+        }
+      }
+
+      if (items) return items;
+      return initialized ? [] : DEFAULT_ITEMS.slice();
+    }
+
+    function saveCloset() {
+      syncMetadataToAppFolder(closetItems);
+    }
+
     async function savePhotoToAppFolder(itemId, file) {
       sessionImageUrls[itemId] = URL.createObjectURL(file);
       const fs = getCapFilesystem();
@@ -274,18 +334,28 @@
         if (label) label.textContent = '웹 모드 · 사계절 직접 등록 · 텍스트 AI 코디';
         return;
       }
-      if (label) label.textContent = 'Android 네이티브 모드 · closet_photos 폴더 자동 연동';
+      if (label) label.textContent = 'Android 네이티브 모드 · closet_photos & 메타데이터 이중 저장';
 
       try {
         const dirRes = await fs.readdir({ path: PHOTO_DIR, directory: 'DATA' });
         const files = dirRes.files || [];
+        let updated = false;
+
         for (const f of files) {
           const fileName = typeof f === 'string' ? f : f.name;
           const itemId = fileName.replace(/\.[^.]+$/, '');
-          if (!closetItems.some(item => item.id === itemId)) continue;
-          const uriRes = await fs.getUri({ path: `${PHOTO_DIR}/${fileName}`, directory: 'DATA' });
+          const item = closetItems.find(x => x.id === itemId);
+          if (!item) continue;
+
+          const relPath = `${PHOTO_DIR}/${fileName}`;
+          if (!item.photoPath) {
+            item.photoPath = relPath;
+            updated = true;
+          }
+          const uriRes = await fs.getUri({ path: item.photoPath, directory: 'DATA' });
           sessionImageUrls[itemId] = window.Capacitor.convertFileSrc(uriRes.uri);
         }
+        if (updated) saveCloset();
       } catch (e) {}
     }
 
@@ -299,29 +369,8 @@
       } catch (e) {}
     }
 
-    function loadCloset() {
-      try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (!raw) return DEFAULT_ITEMS.slice();
-        const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) && parsed.length > 0 ? parsed : DEFAULT_ITEMS.slice();
-      } catch (e) {
-        return DEFAULT_ITEMS.slice();
-      }
-    }
-
-    let closetItems = loadCloset();
-
-    function saveCloset() {
-      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(closetItems)); } catch (e) {}
-    }
-
     function escapeHtml(str) {
       return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-    }
-
-    function normalizeText(str) {
-      return String(str || '').toLowerCase().replace(/\s+/g, '');
     }
 
     function switchTab(tabName) {
@@ -427,32 +476,6 @@
     document.getElementById('filter-season').addEventListener('change', renderCloset);
     document.getElementById('filter-search').addEventListener('input', renderCloset);
 
-    async function handleBulkImageMatch(fileList) {
-      const files = Array.from(fileList || []);
-      if (files.length === 0) return;
-      let matchedCount = 0;
-      for (const file of files) {
-        const baseName = file.name.replace(/\.[^.]+$/, '');
-        const normBase = normalizeText(baseName);
-        const matched = closetItems.find(item => {
-          const normItemName = normalizeText(item.name);
-          return normItemName && (normBase.includes(normItemName) || normItemName.includes(normBase));
-        });
-        if (matched) {
-          matched.photoPath = await savePhotoToAppFolder(matched.id, file);
-          if (!matched.fileName) matched.fileName = file.name;
-          matchedCount++;
-        }
-      }
-      saveCloset();
-      renderCloset();
-      if (lastRecommendations.length > 0) renderRecommendations(lastRecommendations);
-      alert(files.length + '개 파일 중 ' + matchedCount + '개 옷장에 연결되었습니다.');
-    }
-
-    document.getElementById('bulk-image-input').addEventListener('change', (e) => { handleBulkImageMatch(e.target.files); e.target.value = ''; });
-    document.getElementById('rec-bulk-image-input').addEventListener('change', (e) => { handleBulkImageMatch(e.target.files); e.target.value = ''; });
-
     document.getElementById('btn-export-json').addEventListener('click', () => {
       const blob = new Blob([JSON.stringify(closetItems, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
@@ -512,9 +535,13 @@
       switchTab('closet');
     });
 
-    const savedKey = localStorage.getItem(API_KEY_STORAGE);
-    if (savedKey) document.getElementById('api-key-input').value = savedKey;
-    document.getElementById('api-key-input').addEventListener('input', (e) => localStorage.setItem(API_KEY_STORAGE, e.target.value.trim()));
+    try {
+      const savedKey = localStorage.getItem(API_KEY_STORAGE);
+      if (savedKey) document.getElementById('api-key-input').value = savedKey;
+    } catch (e) {}
+    document.getElementById('api-key-input').addEventListener('input', (e) => {
+      try { localStorage.setItem(API_KEY_STORAGE, e.target.value.trim()); } catch (err) {}
+    });
 
     document.getElementById('rec-mood').addEventListener('change', (e) => {
       const customInput = document.getElementById('rec-mood-custom');
@@ -567,7 +594,9 @@
       }
 
       statusEl.textContent = '텍스트 옷장 목록으로 Gemini AI 추천 중...';
-      const minimalCloset = closetItems.map(i => ({ id: i.id, name: i.name, category: i.category, color: i.color || '', seasons: i.seasons || [] }));
+      const seasonItems = closetItems.filter(i => (i.seasons || []).includes(season));
+      const pool = seasonItems.length >= 4 ? seasonItems : closetItems;
+      const minimalCloset = pool.map(i => ({ id: i.id, name: i.name, category: i.category, color: i.color || '', seasons: i.seasons || [] }));
       const anchorItem = closetItems.find(i => i.id === anchorId);
       const prompt = [
         '당신은 남성 패션 스타일리스트입니다.',
@@ -576,18 +605,51 @@
         JSON.stringify(minimalCloset)
       ].join('\n');
 
+      const models = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+      let parsed = null;
+      let lastErr = null;
+
       try {
-        const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=' + encodeURIComponent(apiKey), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseMimeType: 'application/json' } })
-        });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const data = await res.json();
-        const parsed = JSON.parse(data.candidates?.[0]?.content?.parts?.[0]?.text || '[]');
-        if (!Array.isArray(parsed) || !parsed.length) throw new Error('형식 오류');
-        lastRecommendations = parsed.slice(0, 3);
-        statusEl.textContent = 'AI 텍스트 코디 추천 완료!';
+        for (const model of models) {
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              const res = await fetch(
+                'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent?key=' + encodeURIComponent(apiKey),
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    contents: [{ parts: [{ text: prompt }] }],
+                    generationConfig: { responseMimeType: 'application/json' }
+                  })
+                }
+              );
+
+              if (res.status === 503 && attempt === 0) {
+                statusEl.textContent = model + ' 서버 혼잡(503) — 재시도 중...';
+                await new Promise(r => setTimeout(r, 1500));
+                continue;
+              }
+
+              if (!res.ok) throw new Error('HTTP ' + res.status);
+
+              const data = await res.json();
+              const candidate = JSON.parse(data.candidates?.[0]?.content?.parts?.[0]?.text || '[]');
+              if (!Array.isArray(candidate) || !candidate.length) throw new Error('형식 오류');
+
+              parsed = candidate.slice(0, 3);
+              statusEl.textContent = 'AI 텍스트 코디 추천 완료! (' + model + ')';
+              break;
+            } catch (err) {
+              lastErr = err;
+              if (!String(err.message).includes('503')) break;
+            }
+          }
+          if (parsed) break;
+        }
+
+        if (!parsed) throw (lastErr || new Error('응답 없음'));
+        lastRecommendations = parsed;
       } catch (err) {
         statusEl.textContent = 'API 실패(' + err.message + ') → 로컬 조합 대체';
         lastRecommendations = generateLocalFallback(season, mood, anchorId);
@@ -693,9 +755,14 @@
       }
     }
 
-    renderCloset();
-    populateAnchorSelect();
-    loadPhotosFromAppFolder().then(renderCloset);
+    (async function initApp() {
+      closetItems = await loadMetadataWithFallback();
+      await syncMetadataToAppFolder(closetItems);
+      renderCloset();
+      populateAnchorSelect();
+      await loadPhotosFromAppFolder();
+      renderCloset();
+    })();
   </script>
 </body>
 </html>
