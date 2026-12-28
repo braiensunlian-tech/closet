@@ -1,78 +1,670 @@
-const PHOTO_DIR = 'closet_photos';
-
-function getCapFilesystem() {
-  const cap = window.Capacitor;
-  if (cap && cap.isNativePlatform && cap.isNativePlatform() && cap.Plugins?.Filesystem) {
-    return cap.Plugins.Filesystem;
-  }
-  return null;
-}
-
-// 1) 업로드한 파일을 앱 전용 폴더에 복사 저장
-async function savePhotoToAppFolder(itemId, file) {
-  const fs = getCapFilesystem();
-  const objectUrl = URL.createObjectURL(file);
-  sessionImageUrls[itemId] = objectUrl;
-
-  if (!fs) return '';
-
-  const ext = (file.name.split('.').pop() || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg';
-  const relativePath = `${PHOTO_DIR}/${itemId}.${ext}`;
-
-  const base64Data = await new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
-
-  await fs.writeFile({
-    path: relativePath,
-    data: base64Data,
-    directory: 'DATA', // 앱 내부 저장소(filesDir)
-    recursive: true
-  });
-
-  return relativePath;
-}
-
-// 2) 앱 켤 때 closet_photos 폴더만 스캔해 메타데이터와 매칭 로드
-async function loadPhotosFromAppFolder() {
-  const fs = getCapFilesystem();
-  if (!fs) return;
-
-  try {
-    const dirRes = await fs.readdir({ path: PHOTO_DIR, directory: 'DATA' });
-    const files = dirRes.files || [];
-
-    for (const f of files) {
-      const fileName = typeof f === 'string' ? f : f.name;
-      const itemId = fileName.replace(/\.[^.]+$/, '');
-      const exists = closetItems.some(item => item.id === itemId);
-      if (!exists) continue;
-
-      const uriRes = await fs.getUri({
-        path: `${PHOTO_DIR}/${fileName}`,
-        directory: 'DATA'
-      });
-      sessionImageUrls[itemId] = window.Capacitor.convertFileSrc(uriRes.uri);
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MY CLOSET AI — 사계절 디지털 옷장 &amp; 텍스트 코디 추천</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif;
+      background-color: #f8fafc;
+      color: #0f172a;
+      overflow-x: hidden;
     }
-  } catch (e) {
-    // 첫 실행 시 폴더가 없을 수 있음
-  }
-}
+    .tab-btn.active { background-color: #0f172a; color: #ffffff; }
+    .season-chip input:checked + span {
+      background-color: #0f172a;
+      color: #ffffff;
+      border-color: #0f172a;
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
 
-// 3) 옷 삭제 시 앱 전용 폴더 내 복사본도 삭제
-async function deletePhotoFromAppFolder(item) {
-  const id = typeof item === 'string' ? item : item?.id;
-  delete sessionImageUrls[id];
+  <header class="bg-white border-b border-slate-200 sticky top-0 z-30">
+    <div class="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-2">
+        <div class="w-8 h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center font-bold text-sm">MC</div>
+        <div>
+          <h1 class="text-base font-bold leading-tight">MY CLOSET AI</h1>
+          <p id="storage-mode-label" class="text-xs text-slate-500">사계절 직접 등록 · 텍스트 AI 코디 · 룩북 미리보기</p>
+        </div>
+      </div>
 
-  const fs = getCapFilesystem();
-  if (!fs || !item?.photoPath) return;
+      <nav class="flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
+        <button type="button" data-tab="closet" class="tab-btn active px-3 py-1.5 rounded-lg text-sm font-medium transition">내 옷장</button>
+        <button type="button" data-tab="add" class="tab-btn px-3 py-1.5 rounded-lg text-sm font-medium transition text-slate-600 hover:text-slate-900">옷 직접 등록</button>
+        <button type="button" data-tab="recommend" class="tab-btn px-3 py-1.5 rounded-lg text-sm font-medium transition text-slate-600 hover:text-slate-900">AI 코디 추천 &amp; 룩북</button>
+      </nav>
+    </div>
+  </header>
 
-  try {
-    await fs.deleteFile({ path: item.photoPath, directory: 'DATA' });
-  } catch (e) {
-    // 이미 삭제된 파일이면 무시
-  }
-}
+  <main class="max-w-6xl w-full mx-auto px-4 py-6 flex-1">
+
+    <!-- 1. 내 옷장 -->
+    <section id="tab-closet" class="space-y-4">
+      <div class="bg-white border border-slate-200 rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-2">
+          <select id="filter-category" class="border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white">
+            <option value="전체">카테고리: 전체</option>
+            <option value="아우터">아우터</option>
+            <option value="상의">상의</option>
+            <option value="하의">하의</option>
+            <option value="신발">신발</option>
+          </select>
+          <select id="filter-season" class="border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white">
+            <option value="전체">계절: 전체</option>
+            <option value="봄">봄</option>
+            <option value="여름">여름</option>
+            <option value="가을">가을</option>
+            <option value="겨울">겨울</option>
+          </select>
+          <input id="filter-search" type="text" placeholder="이름·색상 검색..." class="border border-slate-300 rounded-lg px-3 py-2 text-sm w-44 sm:w-56" />
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <label class="cursor-pointer bg-slate-100 hover:bg-slate-200 text-slate-800 px-3 py-2 rounded-lg text-xs font-medium transition">
+            사진 일괄 연결
+            <input id="bulk-image-input" type="file" accept="image/*" multiple class="hidden" />
+          </label>
+          <button type="button" id="btn-export-json" class="bg-white border border-slate-300 hover:bg-slate-50 px-3 py-2 rounded-lg text-xs font-medium">목록 백업(JSON)</button>
+          <button type="button" id="btn-reset-default" class="bg-white border border-rose-200 text-rose-600 hover:bg-rose-50 px-3 py-2 rounded-lg text-xs font-medium">초기 옷장 복원</button>
+        </div>
+      </div>
+
+      <p id="closet-count" class="text-xs text-slate-500 px-1"></p>
+      <div id="closet-grid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4"></div>
+    </section>
+
+    <!-- 2. 옷 직접 등록 -->
+    <section id="tab-add" class="hidden">
+      <div class="max-w-2xl mx-auto bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
+        <div>
+          <h2 class="text-lg font-bold">새 옷 직접 등록</h2>
+          <p class="text-sm text-slate-500 mt-1">
+            안드로이드 앱에서는 사진이 앱 내부 <code>closet_photos/</code> 폴더에 복사 저장되고, 삭제 시 함께 지워집니다.
+          </p>
+        </div>
+
+        <form id="add-item-form" class="space-y-4">
+          <div>
+            <label class="block text-sm font-medium mb-1.5">옷 사진 (선택)</label>
+            <div class="flex flex-col sm:flex-row gap-4 items-start">
+              <div id="add-preview-box" class="w-32 h-40 rounded-xl border border-dashed border-slate-300 bg-slate-50 flex items-center justify-center overflow-hidden shrink-0">
+                <span class="text-xs text-slate-400 text-center px-2">미리보기 없음</span>
+              </div>
+              <div class="space-y-2 flex-1">
+                <input id="add-image-file" type="file" accept="image/*" class="block w-full text-sm text-slate-600 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-slate-900 file:text-white hover:file:bg-slate-700" />
+                <p id="add-file-name-hint" class="text-xs text-slate-500">선택된 파일 없음</p>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <label for="add-name" class="block text-sm font-medium mb-1.5">옷 이름 *</label>
+            <input id="add-name" type="text" required placeholder="예: 블랙 퍼 후드 블루종" class="w-full border border-slate-300 rounded-xl px-3.5 py-2.5 text-sm" />
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label for="add-category" class="block text-sm font-medium mb-1.5">카테고리 *</label>
+              <select id="add-category" required class="w-full border border-slate-300 rounded-xl px-3.5 py-2.5 text-sm bg-white">
+                <option value="아우터">아우터</option>
+                <option value="상의">상의</option>
+                <option value="하의">하의</option>
+                <option value="신발">신발</option>
+              </select>
+            </div>
+            <div>
+              <label for="add-color" class="block text-sm font-medium mb-1.5">색상 메모</label>
+              <input id="add-color" type="text" placeholder="예: 블랙, 그레이 퍼" class="w-full border border-slate-300 rounded-xl px-3.5 py-2.5 text-sm" />
+            </div>
+          </div>
+
+          <div>
+            <span class="block text-sm font-medium mb-1.5">계절 (중복 선택 가능) *</span>
+            <div class="flex flex-wrap gap-2">
+              <label class="season-chip cursor-pointer"><input type="checkbox" name="add-season" value="봄" class="hidden" /><span class="inline-block px-4 py-1.5 rounded-full border border-slate-300 text-sm transition">봄</span></label>
+              <label class="season-chip cursor-pointer"><input type="checkbox" name="add-season" value="여름" class="hidden" /><span class="inline-block px-4 py-1.5 rounded-full border border-slate-300 text-sm transition">여름</span></label>
+              <label class="season-chip cursor-pointer"><input type="checkbox" name="add-season" value="가을" class="hidden" /><span class="inline-block px-4 py-1.5 rounded-full border border-slate-300 text-sm transition">가을</span></label>
+              <label class="season-chip cursor-pointer"><input type="checkbox" name="add-season" value="겨울" class="hidden" /><span class="inline-block px-4 py-1.5 rounded-full border border-slate-300 text-sm transition">겨울</span></label>
+            </div>
+          </div>
+
+          <div class="pt-2">
+            <button type="submit" class="bg-slate-900 hover:bg-slate-800 text-white px-5 py-2.5 rounded-xl text-sm font-semibold transition">옷장에 등록하기</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- 3. AI 코디 추천 & 룩북 -->
+    <section id="tab-recommend" class="hidden space-y-6">
+      <div class="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 class="text-lg font-bold">텍스트 AI 코디 추천 &amp; 2×2 룩북</h2>
+            <p class="text-sm text-slate-500 mt-0.5">사진은 보내지 않고 <strong>옷장의 텍스트 정보</strong>만 AI에 보내 토큰을 아낍니다.</p>
+          </div>
+          <label class="cursor-pointer bg-slate-100 hover:bg-slate-200 text-slate-800 px-3 py-2 rounded-lg text-xs font-medium transition">
+            룩북용 사진 일괄 연결
+            <input id="rec-bulk-image-input" type="file" accept="image/*" multiple class="hidden" />
+          </label>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div>
+            <label for="api-key-input" class="block text-xs font-medium text-slate-600 mb-1">Gemini API 키</label>
+            <input id="api-key-input" type="password" placeholder="비워두면 내장 로컬 추천 실행" class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm" />
+          </div>
+          <div>
+            <label for="rec-season" class="block text-xs font-medium text-slate-600 mb-1">계절 선택</label>
+            <select id="rec-season" class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white">
+              <option value="겨울">겨울</option>
+              <option value="봄">봄</option>
+              <option value="여름">여름</option>
+              <option value="가을">가을</option>
+            </select>
+          </div>
+          <div>
+            <label for="rec-mood" class="block text-xs font-medium text-slate-600 mb-1">무드 / 스타일</label>
+            <select id="rec-mood" class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white">
+              <option value="꾸안꾸 캐주얼">꾸안꾸 캐주얼</option>
+              <option value="스트릿/워크웨어">스트릿/워크웨어</option>
+              <option value="미니멀 올블랙">미니멀 올블랙</option>
+              <option value="댄디/남친룩">댄디/남친룩</option>
+            </select>
+          </div>
+          <div>
+            <label for="rec-anchor" class="block text-xs font-medium text-slate-600 mb-1">필수 포함 아이템 (선택)</label>
+            <select id="rec-anchor" class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white">
+              <option value="">지정 안 함</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-3">
+          <button type="button" id="btn-generate-rec" class="bg-slate-900 hover:bg-slate-800 text-white px-5 py-2.5 rounded-xl text-sm font-semibold transition">코디 3가지 추천받기</button>
+          <span id="rec-status" class="text-xs text-slate-500"></span>
+        </div>
+      </div>
+
+      <div id="rec-results" class="grid grid-cols-1 lg:grid-cols-3 gap-5"></div>
+    </section>
+
+  </main>
+
+  <script>
+    const STORAGE_KEY = 'smart_closet_v4_metadata';
+    const API_KEY_STORAGE = 'smart_closet_gemini_key';
+    const PHOTO_DIR = 'closet_photos';
+
+    const sessionImageUrls = {};
+    let currentAddFile = null;
+    let currentAddPreviewUrl = null;
+    let lastRecommendations = [];
+
+    const DEFAULT_ITEMS = [
+      { id: 'o1', name: '블랙 퍼 후드 블루종', category: '아우터', color: '블랙/그레이퍼', seasons: ['겨울'], fileName: '', photoPath: '' },
+      { id: 'o2', name: '워크자켓 (카키)', category: '아우터', color: '카키', seasons: ['겨울'], fileName: '', photoPath: '' },
+      { id: 'o3', name: '그레이 초어자켓', category: '아우터', color: '그레이', seasons: ['봄', '가을'], fileName: '', photoPath: '' },
+      { id: 'o4', name: '해링턴자켓 (올리브)', category: '아우터', color: '올리브', seasons: ['봄', '가을'], fileName: '', photoPath: '' },
+      { id: 'o5', name: '투웨이 집업니트 (네이비)', category: '아우터', color: '네이비', seasons: ['겨울'], fileName: '', photoPath: '' },
+      { id: 'o6', name: '아디다스 크롭 후드집업 (그레이)', category: '아우터', color: '그레이', seasons: ['가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 'o7', name: '싱글코트 (검정)', category: '아우터', color: '블랙', seasons: ['겨울'], fileName: '', photoPath: '' },
+      { id: 'o8', name: '울 드리즐러 자켓 (검정)', category: '아우터', color: '블랙', seasons: ['겨울'], fileName: '', photoPath: '' },
+      { id: 't1', name: '데님 레이어드 니트 (멜란지그레이)', category: '상의', color: '멜란지그레이/중청', seasons: ['봄', '가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 't2', name: '긴팔 헨리넥 (와플 블랙)', category: '상의', color: '블랙', seasons: ['봄', '가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 't3', name: '긴팔 헨리넥 (와플 올리브)', category: '상의', color: '올리브', seasons: ['봄', '가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 't4', name: '긴팔 니트 (네이비)', category: '상의', color: '네이비', seasons: ['가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 't5', name: '긴팔 니트 (밝은 블루)', category: '상의', color: '밝은 블루', seasons: ['봄', '가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 't6', name: '흰색 긴팔 티', category: '상의', color: '화이트', seasons: ['봄', '가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 't7', name: '반팔 티 (화이트)', category: '상의', color: '화이트', seasons: ['봄', '여름', '가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 't8', name: '반팔 카라니트 (아이보리)', category: '상의', color: '아이보리', seasons: ['봄', '여름'], fileName: '', photoPath: '' },
+      { id: 'b1', name: '와이드 카고팬츠 (카키)', category: '하의', color: '카키', seasons: ['봄', '가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 'b2', name: '세미와이드 치노팬츠 (챠콜)', category: '하의', color: '챠콜', seasons: ['봄', '가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 'b3', name: '세미와이드 치노팬츠 (베이지)', category: '하의', color: '베이지', seasons: ['봄', '가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 'b4', name: '세미와이드 슬랙스 (그레이)', category: '하의', color: '그레이', seasons: ['봄', '가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 'b5', name: '스트레이트 핏 슬랙스 (블랙)', category: '하의', color: '블랙', seasons: ['봄', '가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 'b6', name: '와이드 핏 데님 (흑청)', category: '하의', color: '흑청', seasons: ['봄', '가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 'b7', name: '와이드 핏 데님 (워시드 인디고)', category: '하의', color: '워시드 인디고', seasons: ['봄', '가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 'b8', name: '스트레이트 핏 데님 (워시드 블랙)', category: '하의', color: '워시드 블랙', seasons: ['봄', '가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 's1', name: '나이키 P-6000 (올검정)', category: '신발', color: '블랙', seasons: ['봄', '여름', '가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 's2', name: '리복 빈티지 트리플블랙 (가죽)', category: '신발', color: '블랙', seasons: ['봄', '여름', '가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 's3', name: '반스 올드스쿨 (올검정 스웨이드)', category: '신발', color: '블랙', seasons: ['봄', '가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 's4', name: '블랙 더비 (라운드토)', category: '신발', color: '블랙', seasons: ['봄', '가을', '겨울'], fileName: '', photoPath: '' },
+      { id: 's5', name: '푸마 팔레르모 (흰색+검정)', category: '신발', color: '화이트/블랙', seasons: ['봄', '여름', '가을', '겨울'], fileName: '', photoPath: '' }
+    ];
+
+    function getCapFilesystem() {
+      const cap = window.Capacitor;
+      if (cap && cap.isNativePlatform && cap.isNativePlatform() && cap.Plugins?.Filesystem) {
+        return cap.Plugins.Filesystem;
+      }
+      return null;
+    }
+
+    async function savePhotoToAppFolder(itemId, file) {
+      sessionImageUrls[itemId] = URL.createObjectURL(file);
+      const fs = getCapFilesystem();
+      if (!fs) return '';
+
+      const ext = (file.name.split('.').pop() || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg';
+      const relativePath = `${PHOTO_DIR}/${itemId}.${ext}`;
+      const base64Data = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+
+      await fs.writeFile({ path: relativePath, data: base64Data, directory: 'DATA', recursive: true });
+      return relativePath;
+    }
+
+    async function loadPhotosFromAppFolder() {
+      const fs = getCapFilesystem();
+      const label = document.getElementById('storage-mode-label');
+      if (!fs) {
+        if (label) label.textContent = '웹 모드 · 사계절 직접 등록 · 텍스트 AI 코디';
+        return;
+      }
+      if (label) label.textContent = 'Android 네이티브 모드 · closet_photos 폴더 자동 연동';
+
+      try {
+        const dirRes = await fs.readdir({ path: PHOTO_DIR, directory: 'DATA' });
+        const files = dirRes.files || [];
+        for (const f of files) {
+          const fileName = typeof f === 'string' ? f : f.name;
+          const itemId = fileName.replace(/\.[^.]+$/, '');
+          if (!closetItems.some(item => item.id === itemId)) continue;
+          const uriRes = await fs.getUri({ path: `${PHOTO_DIR}/${fileName}`, directory: 'DATA' });
+          sessionImageUrls[itemId] = window.Capacitor.convertFileSrc(uriRes.uri);
+        }
+      } catch (e) {}
+    }
+
+    async function deletePhotoFromAppFolder(item) {
+      if (!item) return;
+      delete sessionImageUrls[item.id];
+      const fs = getCapFilesystem();
+      if (!fs || !item.photoPath) return;
+      try {
+        await fs.deleteFile({ path: item.photoPath, directory: 'DATA' });
+      } catch (e) {}
+    }
+
+    function loadCloset() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return DEFAULT_ITEMS.slice();
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) && parsed.length > 0 ? parsed : DEFAULT_ITEMS.slice();
+      } catch (e) {
+        return DEFAULT_ITEMS.slice();
+      }
+    }
+
+    let closetItems = loadCloset();
+
+    function saveCloset() {
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(closetItems)); } catch (e) {}
+    }
+
+    function escapeHtml(str) {
+      return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    function normalizeText(str) {
+      return String(str || '').toLowerCase().replace(/\s+/g, '');
+    }
+
+    function switchTab(tabName) {
+      document.querySelectorAll('.tab-btn').forEach(btn => {
+        const isActive = btn.dataset.tab === tabName;
+        btn.classList.toggle('active', isActive);
+        btn.classList.toggle('text-slate-600', !isActive);
+      });
+      document.getElementById('tab-closet').classList.toggle('hidden', tabName !== 'closet');
+      document.getElementById('tab-add').classList.toggle('hidden', tabName !== 'add');
+      document.getElementById('tab-recommend').classList.toggle('hidden', tabName !== 'recommend');
+      if (tabName === 'closet') renderCloset();
+      if (tabName === 'recommend') {
+        populateAnchorSelect();
+        if (lastRecommendations.length > 0) renderRecommendations(lastRecommendations);
+      }
+    }
+
+    document.querySelectorAll('.tab-btn').forEach(btn => btn.addEventListener('click', () => switchTab(btn.dataset.tab)));
+
+    function getCategoryPlaceholderSvg(category) {
+      const icons = {
+        '아우터': '<path d="M8 4l4 2 4-2 4 4-2 10h-2V9h-8v9H6L4 8l4-4z" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linejoin="round"/>',
+        '상의': '<path d="M7 5l5 2 5-2 3 3-2 3-2-1v9H8v-9l-2 1-2-3 3-3z" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linejoin="round"/>',
+        '하의': '<path d="M7 4h10l1 16h-5l-1-9-1 9H6L7 4z" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linejoin="round"/>',
+        '신발': '<path d="M3 16h18v2H3v-2zm2 0l2-6 4 2 6-1 3 5H5z" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linejoin="round"/>'
+      };
+      return '<svg viewBox="0 0 24 24" class="w-12 h-12 text-slate-300">' + (icons[category] || icons['상의']) + '</svg>';
+    }
+
+    function renderCloset() {
+      const cat = document.getElementById('filter-category').value;
+      const season = document.getElementById('filter-season').value;
+      const search = document.getElementById('filter-search').value.trim().toLowerCase();
+
+      const filtered = closetItems.filter(item => {
+        if (cat !== '전체' && item.category !== cat) return false;
+        if (season !== '전체' && !(item.seasons || []).includes(season)) return false;
+        if (search && !(item.name + ' ' + (item.color || '') + ' ' + item.category).toLowerCase().includes(search)) return false;
+        return true;
+      });
+
+      document.getElementById('closet-count').textContent = '총 ' + filtered.length + '개 아이템 (전체 ' + closetItems.length + '개)';
+      const grid = document.getElementById('closet-grid');
+      if (filtered.length === 0) {
+        grid.innerHTML = '<div class="col-span-full bg-white border border-dashed border-slate-300 rounded-2xl p-10 text-center text-sm text-slate-500">조건에 맞는 옷이 없습니다.</div>';
+        return;
+      }
+
+      grid.innerHTML = filtered.map(item => {
+        const imgUrl = sessionImageUrls[item.id];
+        const seasonBadges = (item.seasons || []).map(s => '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px]">' + escapeHtml(s) + '</span>').join('');
+        return (
+          '<article class="bg-white border border-slate-200 rounded-2xl overflow-hidden flex flex-col">' +
+            '<div class="aspect-[4/5] bg-slate-50 relative flex items-center justify-center overflow-hidden border-b border-slate-100">' +
+              (imgUrl ? '<img src="' + imgUrl + '" alt="' + escapeHtml(item.name) + '" class="w-full h-full object-contain p-1" />' : getCategoryPlaceholderSvg(item.category)) +
+              '<span class="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-slate-900/80 text-white text-[10px] font-medium">' + escapeHtml(item.category) + '</span>' +
+            '</div>' +
+            '<div class="p-3 flex-1 flex flex-col gap-2 min-w-0">' +
+              '<div class="min-w-0"><h3 class="text-sm font-semibold truncate">' + escapeHtml(item.name) + '</h3><p class="text-xs text-slate-500 truncate">' + escapeHtml(item.color || '색상 메모 없음') + '</p></div>' +
+              '<div class="flex flex-wrap gap-1">' + seasonBadges + '</div>' +
+              '<div class="mt-auto pt-2 flex items-center gap-1.5">' +
+                '<label class="flex-1 text-center cursor-pointer bg-slate-100 hover:bg-slate-200 text-slate-800 py-1.5 rounded-lg text-[11px] font-medium transition">' +
+                  (imgUrl ? '사진 변경' : '사진 연결') +
+                  '<input type="file" accept="image/*" class="hidden single-img-input" data-id="' + escapeHtml(item.id) + '" />' +
+                '</label>' +
+                '<button type="button" data-delete-id="' + escapeHtml(item.id) + '" class="btn-delete px-2.5 py-1.5 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50 text-[11px]">삭제</button>' +
+              '</div>' +
+            '</div>' +
+          '</article>'
+        );
+      }).join('');
+
+      grid.querySelectorAll('.single-img-input').forEach(input => {
+        input.addEventListener('change', async (e) => {
+          const file = e.target.files[0];
+          if (!file) return;
+          const id = e.target.dataset.id;
+          const item = closetItems.find(x => x.id === id);
+          if (!item) return;
+          item.photoPath = await savePhotoToAppFolder(id, file);
+          item.fileName = file.name;
+          saveCloset();
+          renderCloset();
+          if (lastRecommendations.length > 0) renderRecommendations(lastRecommendations);
+        });
+      });
+
+      grid.querySelectorAll('.btn-delete').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const id = btn.dataset.deleteId;
+          const target = closetItems.find(x => x.id === id);
+          await deletePhotoFromAppFolder(target);
+          closetItems = closetItems.filter(x => x.id !== id);
+          saveCloset();
+          renderCloset();
+          populateAnchorSelect();
+        });
+      });
+    }
+
+    document.getElementById('filter-category').addEventListener('change', renderCloset);
+    document.getElementById('filter-season').addEventListener('change', renderCloset);
+    document.getElementById('filter-search').addEventListener('input', renderCloset);
+
+    async function handleBulkImageMatch(fileList) {
+      const files = Array.from(fileList || []);
+      if (files.length === 0) return;
+      let matchedCount = 0;
+      for (const file of files) {
+        const baseName = file.name.replace(/\.[^.]+$/, '');
+        const normBase = normalizeText(baseName);
+        const matched = closetItems.find(item => {
+          const normItemName = normalizeText(item.name);
+          return normItemName && (normBase.includes(normItemName) || normItemName.includes(normBase));
+        });
+        if (matched) {
+          matched.photoPath = await savePhotoToAppFolder(matched.id, file);
+          if (!matched.fileName) matched.fileName = file.name;
+          matchedCount++;
+        }
+      }
+      saveCloset();
+      renderCloset();
+      if (lastRecommendations.length > 0) renderRecommendations(lastRecommendations);
+      alert(files.length + '개 파일 중 ' + matchedCount + '개 옷장에 연결되었습니다.');
+    }
+
+    document.getElementById('bulk-image-input').addEventListener('change', (e) => { handleBulkImageMatch(e.target.files); e.target.value = ''; });
+    document.getElementById('rec-bulk-image-input').addEventListener('change', (e) => { handleBulkImageMatch(e.target.files); e.target.value = ''; });
+
+    document.getElementById('btn-export-json').addEventListener('click', () => {
+      const blob = new Blob([JSON.stringify(closetItems, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'my_closet_backup.json';
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    document.getElementById('btn-reset-default').addEventListener('click', () => {
+      if (!confirm('옷장 목록을 초기 데이터로 되돌릴까요?')) return;
+      closetItems = DEFAULT_ITEMS.slice();
+      saveCloset();
+      renderCloset();
+      populateAnchorSelect();
+    });
+
+    document.getElementById('add-image-file').addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      currentAddFile = file || null;
+      const box = document.getElementById('add-preview-box');
+      const hint = document.getElementById('add-file-name-hint');
+      if (!file) {
+        box.innerHTML = '<span class="text-xs text-slate-400 text-center px-2">미리보기 없음</span>';
+        hint.textContent = '선택된 파일 없음';
+        return;
+      }
+      if (currentAddPreviewUrl) URL.revokeObjectURL(currentAddPreviewUrl);
+      currentAddPreviewUrl = URL.createObjectURL(file);
+      box.innerHTML = '<img src="' + currentAddPreviewUrl + '" alt="미리보기" class="w-full h-full object-contain" />';
+      hint.textContent = '파일명: ' + file.name;
+    });
+
+    document.getElementById('add-item-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const name = document.getElementById('add-name').value.trim();
+      const category = document.getElementById('add-category').value;
+      const color = document.getElementById('add-color').value.trim();
+      const seasons = Array.from(document.querySelectorAll('input[name="add-season"]:checked')).map(cb => cb.value);
+      if (!name) return alert('옷 이름을 입력해 주세요.');
+      if (seasons.length === 0) return alert('최소 1개 이상의 계절을 선택해 주세요.');
+
+      const newId = 'u_' + Date.now();
+      let photoPath = '';
+      if (currentAddFile) {
+        photoPath = await savePhotoToAppFolder(newId, currentAddFile);
+      }
+
+      closetItems.unshift({ id: newId, name, category, color, seasons, fileName: currentAddFile ? currentAddFile.name : '', photoPath });
+      saveCloset();
+      e.target.reset();
+      currentAddFile = null;
+      document.getElementById('add-preview-box').innerHTML = '<span class="text-xs text-slate-400 text-center px-2">미리보기 없음</span>';
+      document.getElementById('add-file-name-hint').textContent = '선택된 파일 없음';
+      alert('"' + name + '" 아이템이 옷장에 등록되었습니다.');
+      switchTab('closet');
+    });
+
+    const savedKey = localStorage.getItem(API_KEY_STORAGE);
+    if (savedKey) document.getElementById('api-key-input').value = savedKey;
+    document.getElementById('api-key-input').addEventListener('input', (e) => localStorage.setItem(API_KEY_STORAGE, e.target.value.trim()));
+
+    function populateAnchorSelect() {
+      const sel = document.getElementById('rec-anchor');
+      const prev = sel.value;
+      sel.innerHTML = '<option value="">지정 안 함</option>' + closetItems.map(item => '<option value="' + escapeHtml(item.id) + '">[' + escapeHtml(item.category) + '] ' + escapeHtml(item.name) + '</option>').join('');
+      if (prev) sel.value = prev;
+    }
+
+    function generateLocalFallback(season, mood, anchorId) {
+      const byCat = (cat) => closetItems.filter(i => i.category === cat && (i.seasons || []).includes(season));
+      const pick = (arr, fallbackCat, idx) => {
+        const list = arr.length > 0 ? arr : closetItems.filter(i => i.category === fallbackCat);
+        return list.length ? list[idx % list.length] : null;
+      };
+      const anchor = closetItems.find(i => i.id === anchorId) || null;
+      return [0, 1, 2].map(i => {
+        const outer = (anchor && anchor.category === '아우터') ? anchor : pick(byCat('아우터'), '아우터', i);
+        const top = (anchor && anchor.category === '상의') ? anchor : pick(byCat('상의'), '상의', i);
+        const bottom = (anchor && anchor.category === '하의') ? anchor : pick(byCat('하의'), '하의', i);
+        const shoes = (anchor && anchor.category === '신발') ? anchor : pick(byCat('신발'), '신발', i);
+        return {
+          title: season + ' ' + mood + ' 룩 #' + (i + 1),
+          reason: season + ' 계절감에 맞춰 보유 아이템 중 균형 잡힌 조합입니다.',
+          itemIds: [outer?.id, top?.id, bottom?.id, shoes?.id].filter(Boolean)
+        };
+      });
+    }
+
+    document.getElementById('btn-generate-rec').addEventListener('click', async () => {
+      const apiKey = document.getElementById('api-key-input').value.trim();
+      const season = document.getElementById('rec-season').value;
+      const mood = document.getElementById('rec-mood').value;
+      const anchorId = document.getElementById('rec-anchor').value;
+      const statusEl = document.getElementById('rec-status');
+
+      if (!apiKey) {
+        statusEl.textContent = 'API 키가 비어 있어 내장 로컬 조합으로 추천했습니다.';
+        lastRecommendations = generateLocalFallback(season, mood, anchorId);
+        renderRecommendations(lastRecommendations);
+        return;
+      }
+
+      statusEl.textContent = '텍스트 옷장 목록으로 Gemini AI 추천 중...';
+      const minimalCloset = closetItems.map(i => ({ id: i.id, name: i.name, category: i.category, color: i.color || '', seasons: i.seasons || [] }));
+      const anchorItem = closetItems.find(i => i.id === anchorId);
+      const prompt = [
+        '당신은 남성 패션 스타일리스트입니다.',
+        '아래 옷장 JSON 목록(텍스트만 제공) 안에서만 골라 계절 "' + season + '", 무드 "' + mood + '"' + (anchorItem ? ', 필수 포함 "' + anchorItem.id + '"' : '') + ' 조건의 코디 3가지를 추천하세요.',
+        'JSON 배열만 출력: [{"title":"제목","reason":"이유","itemIds":["id1","id2","id3","id4"]}]',
+        JSON.stringify(minimalCloset)
+      ].join('\n');
+
+      try {
+        const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=' + encodeURIComponent(apiKey), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseMimeType: 'application/json' } })
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        const parsed = JSON.parse(data.candidates?.[0]?.content?.parts?.[0]?.text || '[]');
+        if (!Array.isArray(parsed) || !parsed.length) throw new Error('형식 오류');
+        lastRecommendations = parsed.slice(0, 3);
+        statusEl.textContent = 'AI 텍스트 코디 추천 완료!';
+      } catch (err) {
+        statusEl.textContent = 'API 실패(' + err.message + ') → 로컬 조합 대체';
+        lastRecommendations = generateLocalFallback(season, mood, anchorId);
+      }
+      renderRecommendations(lastRecommendations);
+    });
+
+    function renderRecommendations(recs) {
+      const container = document.getElementById('rec-results');
+      container.innerHTML = (recs || []).map((rec, idx) => {
+        const items = (rec.itemIds || []).map(id => closetItems.find(x => x.id === id)).filter(Boolean);
+        const slots = [0, 1, 2, 3].map(sIdx => {
+          const item = items[sIdx];
+          if (!item) return '<div class="bg-slate-50 flex items-center justify-center text-[10px] text-slate-300">-</div>';
+          const imgUrl = sessionImageUrls[item.id];
+          return (
+            '<div class="bg-slate-50 relative flex flex-col items-center justify-center p-2 overflow-hidden">' +
+              (imgUrl ? '<img src="' + imgUrl + '" alt="' + escapeHtml(item.name) + '" class="w-full h-full object-contain" />' : getCategoryPlaceholderSvg(item.category) + '<span class="text-[10px] text-slate-500 text-center mt-1">' + escapeHtml(item.name) + '</span>') +
+              '<span class="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-white/90 text-[9px] text-slate-700 border border-slate-200">' + escapeHtml(item.category) + '</span>' +
+            '</div>'
+          );
+        }).join('');
+
+        return (
+          '<article class="bg-white border border-slate-200 rounded-2xl overflow-hidden flex flex-col">' +
+            '<div class="grid grid-cols-2 grid-rows-2 gap-px bg-slate-200 aspect-square border-b border-slate-200">' + slots + '</div>' +
+            '<div class="p-4 flex-1 flex flex-col gap-3">' +
+              '<div><h3 class="text-sm font-bold">' + escapeHtml(rec.title) + '</h3><p class="text-xs text-slate-500 mt-1">' + escapeHtml(rec.reason) + '</p></div>' +
+              '<button type="button" data-rec-idx="' + idx + '" class="btn-save-lookbook mt-auto w-full bg-slate-900 hover:bg-slate-800 text-white py-2 rounded-xl text-xs font-semibold transition">2×2 룩북 PNG 저장</button>' +
+            '</div>' +
+          '</article>'
+        );
+      }).join('');
+
+      container.querySelectorAll('.btn-save-lookbook').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const rec = lastRecommendations[Number(btn.dataset.recIdx)];
+          if (rec) downloadLookbookPng(rec);
+        });
+      });
+    }
+
+    function loadImgElement(src) {
+      return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => resolve(img);
+        img.onerror = reject;
+        img.src = src;
+      });
+    }
+
+    async function downloadLookbookPng(rec) {
+      const size = 900, half = size / 2;
+      const canvas = document.createElement('canvas');
+      canvas.width = size; canvas.height = size + 120;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      const items = (rec.itemIds || []).map(id => closetItems.find(x => x.id === id)).filter(Boolean);
+      for (let i = 0; i < 4; i++) {
+        const x = (i % 2) * half, y = Math.floor(i / 2) * half;
+        ctx.fillStyle = '#f8fafc'; ctx.fillRect(x + 4, y + 4, half - 8, half - 8);
+        const item = items[i];
+        if (!item) continue;
+        const imgUrl = sessionImageUrls[item.id];
+        if (imgUrl) {
+          try {
+            const img = await loadImgElement(imgUrl);
+            const scale = Math.min((half - 40) / img.width, (half - 60) / img.height);
+            const dw = img.width * scale, dh = img.height * scale;
+            ctx.drawImage(img, x + (half - dw) / 2, y + (half - dh - 20) / 2, dw, dh);
+          } catch (e) {}
+        }
+        ctx.fillStyle = '#0f172a'; ctx.font = 'bold 16px sans-serif';
+        ctx.fillText('[' + item.category + '] ' + item.name, x + 16, y + half - 18, half - 32);
+      }
+      ctx.fillStyle = '#0f172a'; ctx.font = 'bold 24px sans-serif';
+      ctx.fillText(rec.title, 24, size + 46, size - 48);
+      const a = document.createElement('a');
+      a.download = (rec.title || 'lookbook').replace(/[\\/:*?"<>|\s]+/g, '_') + '.png';
+      a.href = canvas.toDataURL('image/png');
+      a.click();
+    }
+
+    renderCloset();
+    populateAnchorSelect();
+    loadPhotosFromAppFolder().then(renderCloset);
+  </script>
+</body>
+</html>
