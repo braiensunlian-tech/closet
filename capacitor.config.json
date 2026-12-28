@@ -1,0 +1,8 @@
+{
+  "appId": "com.personal.smartcloset",
+  "appName": "MY CLOSET AI",
+  "webDir": "www",
+  "android": {
+    "allowMixedContent": false
+  }
+}
