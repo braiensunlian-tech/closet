@@ -715,7 +715,7 @@
       const anchorItem = closetItems.find(i => i.id === anchorId);
       const prompt = [
         '당신은 남성 패션 스타일리스트입니다.',
-        '아래 옷장 JSON 목록(텍스트만 제공) 안에서만 골라 계절 "' + season + '", 무드 "' + mood + '"' + (anchorItem ? ', 필수 포함 "' + anchorItem.id + '"' : '') + ' 조건의 코디 3가지를 추천하세요.',
+        '아래 옷장 JSON 목록(텍스트만 제공) 안에서만 골라 계절 "' + season + '", 무드 "' + mood + '"' + (anchorItem ? ', 필수 포함 "' + anchorItem.id + '"' : '') + ' 조건의 코디 3가지를 추천하세요. 추가로 추천하고 싶은 내용이 있다면 적어주세요.',
         'JSON 배열만 출력: [{"title":"제목","reason":"이유","itemIds":["id1","id2","id3","id4"]}]',
         JSON.stringify(minimalCloset)
       ].join('\n');
